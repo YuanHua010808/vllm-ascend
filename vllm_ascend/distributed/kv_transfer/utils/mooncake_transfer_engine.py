@@ -5,10 +5,12 @@ class GlobalTE:
     def __init__(self):
         self.transfer_engine = None
         self.is_register_buffer: bool = False
+        self._engine_args = None
         self.transfer_engine_lock = threading.Lock()
         self.register_buffer_lock = threading.Lock()
 
-    def get_transfer_engine(self, hostname: str, device_name: str | None):
+    def get_transfer_engine(self, hostname: str, device_name: str | None, protocol: str = "ascend", metadata_server: str = "P2PHANDSHAKE"):
+        requested_args = (hostname, device_name or "", protocol, metadata_server)
         if self.transfer_engine is None:
             with self.transfer_engine_lock:
                 # Double-Checked Locking
@@ -21,11 +23,15 @@ class GlobalTE:
                             "https://github.com/kvcache-ai/Mooncake/blob/main/doc/en/build.md "  # noqa: E501
                             "to run vLLM with MooncakeConnector."
                         ) from e
-                    self.transfer_engine = TransferEngine()
+                    engine = TransferEngine()
                     device_name = device_name if device_name is not None else ""
-                    ret_value = self.transfer_engine.initialize(hostname, "P2PHANDSHAKE", "ascend", device_name)
+                    ret_value = engine.initialize(hostname, metadata_server, protocol, device_name)
                     if ret_value != 0:
                         raise RuntimeError(f"TransferEngine initialization failed with ret_value: {ret_value}")
+                    self.transfer_engine = engine
+                    self._engine_args = requested_args
+        if self._engine_args != requested_args:
+            raise RuntimeError(f"GlobalTE configuration mismatch: {self._engine_args} != {requested_args}")
         return self.transfer_engine
 
     def register_buffer(self, ptrs: list[int], sizes: list[int]):

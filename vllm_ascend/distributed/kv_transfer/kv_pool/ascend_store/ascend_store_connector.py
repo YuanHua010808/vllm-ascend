@@ -173,6 +173,10 @@ class AscendStoreConnector(KVConnectorBase_V1, SupportsHMA):
         """
         if self.connector_scheduler is not None:
             self.connector_scheduler.update_connector_output(connector_output)
+            # ASCEND_STORE_SEND_COMPLETION_CLEANUP_FIX
+            self.connector_scheduler.update_finished_sending(
+                connector_output.finished_sending
+            )
 
         # Get the KV events
         kv_cache_events = connector_output.kv_cache_events

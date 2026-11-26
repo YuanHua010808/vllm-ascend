@@ -805,6 +805,9 @@ class KVPoolWorker:
         # Initialize store, register buffers, and start transfer threads
         # directly here (like main) — no separate init_backend handshake.
         self.m_store.register_buffer(ptrs, lengths)
+        import os as _tp_env
+        if _tp_env.getenv("VLLM_ASCEND_KV_TP_BROADCAST_MODE") == "adxl_read":
+            self.m_store._tp_adxl_regions = tuple(zip(ptrs, lengths))
         self._start_kv_transfer_threads()
 
     def start_load_kv(self, metadata: AscendConnectorMetadata):
