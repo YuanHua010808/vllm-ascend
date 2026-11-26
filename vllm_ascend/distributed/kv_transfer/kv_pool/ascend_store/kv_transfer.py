@@ -1109,39 +1109,14 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         block_id_list: list[int],
     ) -> None:
         # TP_KV_BROADCAST_FIX_V4_2_PACKED
-        import json
         import os
-        import time
 
         broadcaster = self._tp_broadcaster
         root_rank = self._tp_broadcast_root_rank
         req_id = req_meta.req_id
         if broadcaster is None:
             raise RuntimeError("Broadcast entries exist without a broadcaster")
-        begin_ns = time.perf_counter_ns()
-        profile = broadcaster.profile
-        metrics = dict(
-            version="TP_KV_BROADCAST_FIX_V4_2_PACKED", pid=os.getpid(),
-            device=broadcaster._device, tp_rank=self.tp_rank, tp_size=self.tp_size,
-            root=root_rank, request_id=str(req_id),
-            group_ranks=broadcaster.group_ranks,
-            payload_bytes=sum(sum(row) for row in size_list), keys=len(key_list),
-            begin_ns=begin_ns, root_get_ms=None,
-        )
 
-        def emit(status):
-            if not profile:
-                return
-            metrics.update(broadcaster.last_prepare)
-            metrics.update(broadcaster.last_broadcast)
-            metrics.update(broadcaster.last_layout)
-            metrics.update(
-                status=status, sequence=broadcaster._sequence - 1,
-                flatten_ms=broadcaster.last_flatten_ms,
-                end_ns=time.perf_counter_ns(),
-            )
-            metrics["total_ms"] = (metrics["end_ns"] - begin_ns) / 1e6
-            logger.info("[KVPool][TPBroadcastProfile] %s", json.dumps(metrics, separators=(",", ":")))
 
         try:
             ready = broadcaster.prepare_request(
@@ -1154,7 +1129,6 @@ class KVCacheStoreRecvingThread(KVTransferThread):
                 if broadcaster.adxl.pipeline:
                     from .tp_adxl_pipeline import prepare
                     broadcaster.adxl.pipeline_batches = prepare(broadcaster.adxl, size_list)
-            metrics["prepare_ms"] = (time.perf_counter_ns() - begin_ns) / 1e6
         except Exception:
             logger.exception("[KVPool][TPBroadcastV2] request agreement failed req=%s; stopping worker", req_id)
             # The base transfer thread catches Exception and reports request
@@ -1163,42 +1137,32 @@ class KVCacheStoreRecvingThread(KVTransferThread):
             os._exit(86)
         if not ready:
             logger.warning("[KVPool][TPBroadcastV2] fallback_per_rank req=%s tp_rank=%d", req_id, self.tp_rank)
-            t = time.perf_counter_ns()
             ret = self.m_store.get(key_list, addr_list, size_list)
-            metrics["root_get_ms"] = (time.perf_counter_ns() - t) / 1e6
             self._record_get_result(req_meta, ret, block_id_list)
-            emit("fallback_per_rank")
             return
 
         if broadcaster.mode == "adxl_read" and broadcaster.adxl.pipeline:
             from .tp_adxl_pipeline import execute
             try:
-                if not execute(self, key_list, addr_list, size_list, metrics):
+                if not execute(self, key_list, addr_list, size_list):
                     if len(req_meta.block_ids_by_group) != 1:
                         raise RuntimeError("Hybrid KV pipeline GET failed")
                     self._record_get_result(req_meta, [1] * len(block_id_list), block_id_list)
-                    emit("remote_get_failed")
                     return
-                emit("observed")
             except Exception:
                 logger.exception("[KVPool][TPBroadcastV2] pipeline failed req=%s", req_id)
                 os._exit(86)
             return
 
         ret = None
-        started = time.perf_counter()
         if self.tp_rank == root_rank:
-            t = time.perf_counter_ns()
             try:
                 ret = self.m_store.get(key_list, addr_list, size_list)
             except Exception:
                 logger.exception("[KVPool][TPBroadcastV2] root GET failed req=%s", req_id)
                 ret = None
-            metrics["root_get_ms"] = (time.perf_counter_ns() - t) / 1e6
         try:
-            t = time.perf_counter_ns()
             ret = broadcaster.broadcast_result(ret, len(key_list), src=root_rank)
-            metrics["result_wait_ms"] = (time.perf_counter_ns() - t) / 1e6
             # All ranks see exactly the same per-key failures. Do not broadcast
             # uninitialized or partially fetched KV if ANY key failed.
             if any(code != 0 for code in ret):
@@ -1206,24 +1170,12 @@ class KVCacheStoreRecvingThread(KVTransferThread):
                     raise RuntimeError("Hybrid KV remote GET failed; invalid-block recompute is unsupported by this base version")
                 self._record_get_result(req_meta, [1] * len(block_id_list), block_id_list)
                 logger.error("[KVPool][TPBroadcastV2] remote_get_failed req=%s keys=%d; data broadcast skipped", req_id, len(key_list))
-                emit("remote_get_failed")
                 return
-            metrics["broadcast_begin_ns"] = time.perf_counter_ns()
             if not broadcaster.broadcast_nested(addr_list, size_list, src=root_rank):
                 raise RuntimeError("Communicator became unavailable after request agreement")
-            metrics["broadcast_end_ns"] = time.perf_counter_ns()
-            metrics["broadcast_wall_ms"] = (metrics["broadcast_end_ns"] - metrics["broadcast_begin_ns"]) / 1e6
         except Exception:
             logger.exception("[KVPool][TPBroadcastV2] collective failed req=%s; stopping worker without replay", req_id)
             os._exit(86)
-
-        emit("observed")
-        payload = sum(sum(row) for row in size_list)
-        logger.info(
-            "[KVPool][TPBroadcastV2] loaded req=%s tp_rank=%d root=%d keys=%d bytes=%d remote_get=%d elapsed_ms=%.3f",
-            req_id, self.tp_rank, root_rank, len(key_list), payload,
-            int(self.tp_rank == root_rank), (time.perf_counter() - started) * 1000,
-        )
 
 
 class KVCacheStoreKeyLayerSendingThread(KVTransferThread):

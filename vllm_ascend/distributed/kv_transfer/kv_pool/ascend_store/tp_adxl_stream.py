@@ -9,7 +9,6 @@ from itertools import chain
 import json
 import logging
 import os
-from time import perf_counter_ns as now
 
 log = logging.getLogger(__name__)
 READY, FAILED = b"1", b"0"
@@ -121,7 +120,7 @@ class Window:
             raise ValueError("positive integer weights required")
         return cls(open_store(broadcaster), weights, depth, capacity)
 
-    def execute(self, owner, keys, addresses, sizes, metrics):
+    def execute(self, owner, keys, addresses, sizes):
         fan = owner._tp_broadcaster.adxl
         b = fan.b
         root = b.tp_rank == b.root_rank
@@ -136,52 +135,32 @@ class Window:
         published = acknowledged = 0
         read_error = None
         ok = True
-        get_time = read_time = credit_time = ready_time = calls = 0
         for i,(lo,hi,waves) in enumerate(batches):
             ready = f"{prefix}{i}/ready"
             if root:
                 if i >= depth:
                     oldest = i-depth
                     acks = [f"{prefix}{oldest}/ack{r}" for r in peers]
-                    t = now()
                     ok = all(v == READY for v in self.store.multi_get(acks))
-                    credit_time += now()-t
                     acknowledged += 1
                 if ok:
-                    t = now()
                     ok = get_ok(owner.m_store, keys, addresses, sizes, lo, hi)
-                    end = now()
-                    get_time += end-t
-                    metrics[f"pipe_get{i}_begin_ns"] = t
-                    metrics[f"pipe_get{i}_end_ns"] = end
-                if i == 0 and ok: metrics["broadcast_begin_ns"] = now()
                 self.store.set(ready, READY if ok else FAILED)
                 if ok: published += 1
             else:
-                t = now()
                 ok = self.store.get(ready) == READY
-                ready_time += now()-t
-                if i == 0 and ok: metrics["broadcast_begin_ns"] = now()
             if not ok: break
             if not root:
                 if read_error is None:
-                    t = now()
                     try:
                         fan.native.read(plan[0],plan[1],plan[2],waves)
                     except Exception as exc:
                         read_error = repr(exc)
-                    end = now()
-                    calls += len(waves)
-                    read_time += end-t
-                    metrics[f"pipe_read{i}_begin_ns"] = t
-                    metrics[f"pipe_read{i}_end_ns"] = end
                 if i + depth < n:
                     self.store.set(f"{prefix}{i}/ack{b.tp_rank}", FAILED if read_error else READY)
         # Every participating rank has stopped reading these source addresses.
         # Even after a failed GET, drain outstanding readers before returning.
-        t = now()
         states = b._gather((ok,read_error))
-        end = now()
         if root:
             # On early cancellation, some ACKs were produced but never consumed.
             # TCPStore SET and the Gloo collective use independent connections.
@@ -198,15 +177,4 @@ class Window:
                     self.store.delete_key(f"{prefix}{k}/ack{r}")
         if any(err for _,err in states):
             raise RuntimeError(f"ADXL stream read failed: {states}")
-        if "broadcast_begin_ns" in metrics:
-            metrics["broadcast_end_ns"] = end
-            metrics["broadcast_wall_ms"] = (end-metrics["broadcast_begin_ns"])/1e6
-        metrics.update(pipe_batches=n, pipe_depth=self.depth, pipe_weights=self.weights,
-                       pipe_chunk_bytes=self.chunk_bytes,
-                       pipe_protocol="window", pipe_credit_wait_ms=credit_time/1e6,
-                       pipe_ready_wait_ms=ready_time/1e6, result_wait_ms=ready_time/1e6,
-                       root_get_ms=get_time/1e6 if root else None)
-        b.last_broadcast.update(mode="adxl_read", hccl_calls=0, entries=len(plan[0]),
-                                adxl_read_calls=calls,adxl_read_ms=read_time/1e6,
-                                adxl_ack_ms=(end-t)/1e6)
         return all(succeeded for succeeded,_ in states)

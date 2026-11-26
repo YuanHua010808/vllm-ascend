@@ -7,7 +7,6 @@ import logging
 import os
 from pathlib import Path
 import socket
-import time
 
 log = logging.getLogger(__name__)
 U64 = C.c_uint64
@@ -116,7 +115,6 @@ class Fanout:
                  self.b.tp_rank, self.b.root_rank, endpoint, len(self.regions))
 
     def prepare(self, addresses, lengths):
-        begin = time.perf_counter_ns()
         root = self.b.tp_rank == self.b.root_rank
         source = error = None
         self.plan = None
@@ -144,24 +142,17 @@ class Fanout:
             if len(remote) != len(local):
                 raise RuntimeError("wrong root address count")
         self.plan = (local, remote, sizes, waves)
-        self.b.last_prepare.update(mode="adxl_read", adxl_plan_ms=(time.perf_counter_ns() - begin) / 1e6)
 
     def finish(self):
         local, remote, sizes, waves = self.plan
         self.plan = None
         error = None
-        begin = time.perf_counter_ns()
         try:
             if self.b.tp_rank != self.b.root_rank:
                 self.native.read(local, remote, sizes, waves)
         except Exception as exc:
             error = repr(exc)
-        done = time.perf_counter_ns()
         agreed(self.b._gather({"error": error}), "read completion")
-        self.b.last_broadcast.update(mode="adxl_read", entries=len(local), hccl_calls=0,
-                                     adxl_read_calls=len(waves),
-                                     adxl_read_ms=(done - begin) / 1e6 if waves else 0.0,
-                                     adxl_ack_ms=(time.perf_counter_ns() - done) / 1e6)
         return True
 
 

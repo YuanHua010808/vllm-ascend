@@ -1,6 +1,5 @@
 """Overlap the root's next key batch with reads of the completed batch."""
 from itertools import accumulate
-from time import perf_counter_ns
 
 def safe_key_boundaries(sizes, pointers, lengths):
     """Yield (key index, prefix bytes) at source-disjoint whole-key boundaries."""
@@ -59,17 +58,6 @@ def prepare(fan, sizes):
             ends = byte_ends(sizes, safe, fan.window.chunk_bytes)
         else:
             ends = split_ends(sizes, safe, fan.window.weights)
-        cut = ends[0]
-    if fan.b.profile:
-        fan.b.last_prepare.update(pipe_a_keys=cut, pipe_a_bytes=sum(map(sum, sizes[:cut])))
-        if fan.window is None:
-            fan.b.last_prepare["pipe_first_pct"] = fan.first_pct
-        elif fan.window.weights:
-            weights = fan.window.weights
-            fan.b.last_prepare["pipe_first_pct"] = 100 * weights[0] / sum(weights)
-        else:
-            fan.b.last_prepare["pipe_batch_bytes"] = [
-                sum(map(sum, sizes[lo:hi])) for lo, hi in zip([0] + ends[:-1], ends)]
     ranges = zip([0] + ends[:-1], ends)
     batches = []
     offset = 0
@@ -81,65 +69,39 @@ def prepare(fan, sizes):
         offset = end
     return batches
 
-def execute(owner, keys, addresses, sizes, metrics):
+def execute(owner, keys, addresses, sizes):
     fan = owner._tp_broadcaster.adxl
     if fan.window is not None:
-        return fan.window.execute(owner, keys, addresses, sizes, metrics)
+        return fan.window.execute(owner, keys, addresses, sizes)
     b = fan.b
     root = b.tp_rank == b.root_rank
     local, remote, lengths, _ = fan.plan
     fan.plan = None
     batches, fan.pipeline_batches = fan.pipeline_batches, None
-    get_ns = read_ns = wait_ns = calls = 0
     read_error = None
     ok = True
-    metrics["pipe_batches"] = len(batches)
-    for idx, (lo, hi, waves) in enumerate(batches):
+    for lo, hi, waves in batches:
         ret = None
         if root:
-            start = perf_counter_ns()
             try:
                 ret = owner.m_store.get(keys[lo:hi], addresses[lo:hi], sizes[lo:hi])
             except Exception:
                 import logging
                 logging.getLogger(__name__).exception("TP pipeline GET failed for key range %d..%d", lo, hi)
-            end = perf_counter_ns()
-            get_ns += end - start
-            metrics[f"pipe_get{idx}_begin_ns"] = start
-            metrics[f"pipe_get{idx}_end_ns"] = end
 
-        start = perf_counter_ns()
         status = b.broadcast_result(ret, hi - lo, src=b.root_rank)
-        wait_ns += perf_counter_ns() - start
         if any(code != 0 for code in status):
             ok = False
             break
-        if idx == 0:
-            metrics["broadcast_begin_ns"] = perf_counter_ns()
         # Root enters the next GET immediately. Each peer calls the next
         # status collective only after completing this synchronous READ.
         if not root and read_error is None:
-            start = perf_counter_ns()
             try:
                 fan.native.read(local, remote, lengths, waves)
             except Exception as exc:
                 read_error = repr(exc)
-            end = perf_counter_ns()
-            read_ns += end - start
-            calls += len(waves)
-            metrics[f"pipe_read{idx}_begin_ns"] = start
-            metrics[f"pipe_read{idx}_end_ns"] = end
 
-    start = perf_counter_ns()
     errors = b._gather(read_error)
-    end = perf_counter_ns()
     if any(errors):
         raise RuntimeError(f"ADXL pipeline read failure by TP rank: {errors}")
-    if "broadcast_begin_ns" in metrics:
-        metrics["broadcast_end_ns"] = end
-        metrics["broadcast_wall_ms"] = (end - metrics["broadcast_begin_ns"]) / 1e6
-    metrics.update(root_get_ms=get_ns / 1e6 if root else None, result_wait_ms=wait_ns / 1e6)
-    b.last_broadcast.update(mode="adxl_read", hccl_calls=0, entries=len(local),
-                            adxl_read_calls=calls, adxl_read_ms=read_ns / 1e6,
-                            adxl_ack_ms=(end - start) / 1e6)
     return ok
