@@ -708,6 +708,7 @@ class KVPoolScheduler:
             skip_save=skip_save,
             block_hashes=block_hashes,
             is_last_chunk=request_tracker.token_len >= last_chunk_tokens_num,
+            allow_loaded_suffix_save=not self.load_async and not self.use_layerwise and not self.tp_mismatch,
             discard_partial_chunks=self._discard_partial_chunks,
             original_block_size=self.original_block_size,
             kv_cache_group_families=self.kv_cache_group_families,

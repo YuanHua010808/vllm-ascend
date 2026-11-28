@@ -120,6 +120,28 @@ env_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ASCEND_KV_TP_BROADCAST_SHARD_BYTES": lambda: int(
         os.getenv("VLLM_ASCEND_KV_TP_BROADCAST_SHARD_BYTES", str(8 * 1024 * 1024))
     ),
+    # packed, direct or adxl_read. Default packed. Non-secret.
+    "VLLM_ASCEND_KV_TP_BROADCAST_MODE": lambda: os.getenv("VLLM_ASCEND_KV_TP_BROADCAST_MODE", "packed"),
+    # positive HBM staging capacity in bytes. Default 33554432. Non-secret.
+    "VLLM_ASCEND_KV_TP_BROADCAST_PACK_BYTES": lambda: os.getenv("VLLM_ASCEND_KV_TP_BROADCAST_PACK_BYTES", "33554432"),
+    # 1: require initialization, 0: allow agreed startup fallback. Default 1. Non-secret.
+    "VLLM_ASCEND_KV_TP_BROADCAST_STRICT": lambda: os.getenv("VLLM_ASCEND_KV_TP_BROADCAST_STRICT", "1"),
+    # positive control group timeout in seconds. Default 120. Non-secret.
+    "VLLM_ASCEND_KV_TP_BROADCAST_CONTROL_TIMEOUT": lambda: os.getenv("VLLM_ASCEND_KV_TP_BROADCAST_CONTROL_TIMEOUT", "120"),
+    # source rank within this TP group. Default 0. Non-secret.
+    "VLLM_ASCEND_KV_TP_BROADCAST_ROOT_RANK": lambda: os.getenv("VLLM_ASCEND_KV_TP_BROADCAST_ROOT_RANK", "0"),
+    # local path to the ADXL wrapper library. Default empty. Non-secret.
+    "VLLM_ASCEND_KV_ADXL_LIB": lambda: os.getenv("VLLM_ASCEND_KV_ADXL_LIB", ""),
+    # optional local endpoint IP. Default empty. Non-secret.
+    "VLLM_ASCEND_KV_ADXL_IP": lambda: os.getenv("VLLM_ASCEND_KV_ADXL_IP", ""),
+    # 0 or 1, enable pipelined peer reads. Default 0. Non-secret.
+    "VLLM_ASCEND_KV_ADXL_PIPE2": lambda: os.getenv("VLLM_ASCEND_KV_ADXL_PIPE2", "0"),
+    # optional JSON with depth and weights or chunk_bytes. Default empty. Non-secret.
+    "VLLM_ASCEND_KV_ADXL_STREAM": lambda: os.getenv("VLLM_ASCEND_KV_ADXL_STREAM", ""),
+    # first batch percentage, 0..100. Default 50. Non-secret.
+    "VLLM_ASCEND_KV_ADXL_FIRST_PCT": lambda: os.getenv("VLLM_ASCEND_KV_ADXL_FIRST_PCT", "50"),
+    # native connect/read timeout, 1..2147483647 ms. Default 30000. Non-secret.
+    "VLLM_ASCEND_KV_ADXL_TIMEOUT_MS": lambda: os.getenv("VLLM_ASCEND_KV_ADXL_TIMEOUT_MS", "30000"),
 }
 
 # end-env-vars-definition

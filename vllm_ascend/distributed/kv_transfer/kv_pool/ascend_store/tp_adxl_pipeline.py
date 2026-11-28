@@ -45,6 +45,8 @@ def key_indices(sizes):
         at += len(row)
 
 def prepare(fan, sizes):
+    if not sizes:
+        return []
     local, remote, lengths, waves = fan.plan
     root = fan.b.tp_rank == fan.b.root_rank
     source = local if root else remote

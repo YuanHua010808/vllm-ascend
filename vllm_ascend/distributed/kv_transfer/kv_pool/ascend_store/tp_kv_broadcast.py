@@ -15,6 +15,8 @@ import json
 import os
 import threading
 
+from vllm_ascend import envs
+
 import torch
 import torch.distributed as dist
 from vllm.distributed.parallel_state import get_tp_group
@@ -80,7 +82,7 @@ def _build_pack_plan(addrs, sizes, capacity, *, need_scatter):
     def finish_chunk():
         waves = []
         if need_scatter:
-            if _ordered_disjoint(entries):
+            if _ordered_disjoint(entries) or _ordered_disjoint(sorted(entries)):
                 waves = [(0, len(entries))]
             else:
                 waves = scatter_waves(entries)
@@ -134,6 +136,45 @@ def parse_broadcast_group_ids(raw: str | None):
         return frozenset()
 
 
+class TPRequestError(RuntimeError):
+    """All participating ranks have observed the same failed agreement."""
+
+
+def agree_broadcast_groups(tp_size, dcp_size, load_async, layerwise):
+    """Run on the existing TP group, even on ranks with broadcast disabled."""
+    if tp_size <= 1 or dcp_size > 1:
+        return frozenset()
+    error = None
+    config = None
+    try:
+        raw = envs.VLLM_ASCEND_KV_TP_BROADCAST_GROUPS
+        groups = parse_broadcast_group_ids(raw)
+        if raw.strip() and not groups:
+            raise ValueError(f"Invalid broadcast groups {raw!r}")
+        if groups:
+            if not load_async or layerwise:
+                raise ValueError("TP broadcast requires load_async=True and use_layerwise=False")
+            timeout = int(envs.VLLM_ASCEND_KV_TP_BROADCAST_CONTROL_TIMEOUT)
+            if timeout <= 0:
+                raise ValueError("CONTROL_TIMEOUT must be positive")
+            # Validate numeric syntax before any rank creates a new group.
+            shard = envs.VLLM_ASCEND_KV_TP_BROADCAST_SHARD_BYTES
+            pack = int(envs.VLLM_ASCEND_KV_TP_BROADCAST_PACK_BYTES)
+            root = int(envs.VLLM_ASCEND_KV_TP_BROADCAST_ROOT_RANK)
+            strict = envs.VLLM_ASCEND_KV_TP_BROADCAST_STRICT
+            if strict not in ("0", "1"):
+                raise ValueError("STRICT must be 0 or 1")
+            config = ("all" if groups is ALL_GROUPS else sorted(groups), timeout,
+                      shard, pack, root, strict, envs.VLLM_ASCEND_KV_TP_BROADCAST_MODE)
+    except (ValueError, TypeError) as exc:
+        error = str(exc)
+    rows = [None] * tp_size
+    dist.all_gather_object(rows, (config, error), group=get_tp_group().cpu_group)
+    if any(err or row != rows[0][0] for row, err in rows):
+        raise ValueError(f"Incompatible TP broadcast settings by TP rank: {rows}")
+    return groups
+
+
 class TpKvBroadcaster:
     def __init__(self, tp_rank: int, tp_size: int, shard_bytes: int = DEFAULT_SHARD_BYTES):
         self.tp_rank = int(tp_rank)
@@ -147,13 +188,13 @@ class TpKvBroadcaster:
         self._sequence = 0
         self.root_rank = None
         self.group_ranks = []
-        self.mode = os.getenv("VLLM_ASCEND_KV_TP_BROADCAST_MODE", "packed")
-        self.pack_bytes = int(os.getenv("VLLM_ASCEND_KV_TP_BROADCAST_PACK_BYTES", str(DEFAULT_PACK_BYTES)))
+        self.mode = envs.VLLM_ASCEND_KV_TP_BROADCAST_MODE
+        self.pack_bytes = int(envs.VLLM_ASCEND_KV_TP_BROADCAST_PACK_BYTES)
         self._stage = None
         self._copy_kernel = None
         self._packed_request = None
         self._device = torch.npu.current_device()
-        self._strict = os.getenv("VLLM_ASCEND_KV_TP_BROADCAST_STRICT", "1") != "0"
+        self._strict = envs.VLLM_ASCEND_KV_TP_BROADCAST_STRICT != "0"
         if self.tp_size <= 1:
             return
         # The enclosing recv-thread object is constructed by the worker before
@@ -173,7 +214,7 @@ class TpKvBroadcaster:
         tp = get_tp_group()
         ranks = list(dist.get_process_group_ranks(tp.cpu_group))
         self.group_ranks = ranks
-        timeout = int(os.getenv("VLLM_ASCEND_KV_TP_BROADCAST_CONTROL_TIMEOUT", "120"))
+        timeout = int(envs.VLLM_ASCEND_KV_TP_BROADCAST_CONTROL_TIMEOUT)
         logger.info(
             "[KVPool][TPBroadcastV2] init_begin version=%s pid=%d thread=%s "
             "device=%s tp_rank=%d tp_size=%d ranks=%s",
@@ -197,7 +238,7 @@ class TpKvBroadcaster:
                 raise ValueError("shard_bytes must be positive")
             if self.mode not in ("packed", "direct", "adxl_read") or self.pack_bytes <= 0:
                 raise ValueError("MODE must be packed/direct/adxl_read; PACK_BYTES must be positive")
-            self.root_rank = int(os.getenv("VLLM_ASCEND_KV_TP_BROADCAST_ROOT_RANK", "0"))
+            self.root_rank = int(envs.VLLM_ASCEND_KV_TP_BROADCAST_ROOT_RANK)
             if not 0 <= self.root_rank < self.tp_size:
                 raise ValueError("ROOT_RANK out of range")
             with torch.npu.device(self._device):
@@ -226,13 +267,12 @@ class TpKvBroadcaster:
             errors.append("ROOT_RANK differs between TP ranks")
         if len({(v["mode"], v["pack_bytes"]) for v in prepared}) != 1:
             errors.append("MODE/PACK_BYTES differs between TP ranks")
-        if any(v["mode"] == "adxl_read" for v in prepared):
-            if errors:
-                raise RuntimeError(f"ADXL preflight: {errors}")
-            self._ready = True
-            return
         if errors:
             self._initialization_failed("preflight", errors)
+            return
+
+        if self.mode == "adxl_read":
+            self._ready = True
             return
 
         logger.info("[KVPool][TPBroadcastV2] init_hccl device=%s tp_rank=%d", self._device, self.tp_rank)
@@ -265,11 +305,12 @@ class TpKvBroadcaster:
         self._copy_kernel = batch_memcpy_kernel
         with torch.npu.stream(self._stream):
             self._stage = torch.empty(self.pack_bytes, dtype=torch.uint8, device=f"npu:{self._device}")
-            src = torch.arange(256, dtype=torch.int32, device=f"npu:{self._device}").to(torch.uint8)
+            warmup_bytes = min(256, self.pack_bytes)
+            src = torch.arange(warmup_bytes, dtype=torch.int32, device=f"npu:{self._device}").to(torch.uint8)
             dst = torch.zeros_like(src)
             table = torch.tensor([[src.data_ptr(), self._stage.data_ptr()] + [0] * 30,
                                   [self._stage.data_ptr(), dst.data_ptr()] + [0] * 30,
-                                  [256, 256] + [0] * 30],
+                                  [warmup_bytes, warmup_bytes] + [0] * 30],
                                  dtype=torch.int64, device=f"npu:{self._device}")
             for i in range(2):
                 self._copy_kernel[(1,)](table[0, i:i+1], table[1, i:i+1], table[2, i:i+1], BLOCK_SIZE=4096)
@@ -314,12 +355,14 @@ class TpKvBroadcaster:
             raise RuntimeError(message + "; strict=1: stop startup, do not benchmark fallback")
         logger.warning("%s; all TP ranks use per-rank remote GET", message)
 
-    def prepare_request(self, request_id, keys, addrs, sizes, block_ids, src=0) -> bool:
+    def prepare_request(self, request_id, keys, addrs, sizes, block_ids, src=0, local_error=None) -> bool:
         """Agree request identity/order/shape before a root issues remote GET."""
         if not self._ready:
             return False
         error = None
         try:
+            if local_error:
+                raise ValueError(local_error)
             if not 0 <= src < self.tp_size:
                 raise ValueError("root rank out of range")
             if not (len(keys) == len(addrs) == len(sizes) == len(block_ids)):
@@ -345,7 +388,7 @@ class TpKvBroadcaster:
                 ensure_ascii=True, separators=(",", ":"),
             )
             digest = hashlib.sha256(shape.encode()).hexdigest()
-            if packed:
+            if packed and keys:
                 self._prepare_packed(flat_addrs, flat_sizes, src=src)
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"
@@ -354,7 +397,7 @@ class TpKvBroadcaster:
         self._sequence += 1
         if (any(v["error"] for v in rows) or len({v["sequence"] for v in rows}) != 1
                 or len({v["digest"] for v in rows}) != 1):
-            raise RuntimeError(f"TP broadcast request/shape mismatch before GET: {rows}")
+            raise TPRequestError(f"TP broadcast request/shape mismatch before GET: {rows}")
         return True
 
     def broadcast_result(self, ret, count: int, src: int = 0) -> list[int]:

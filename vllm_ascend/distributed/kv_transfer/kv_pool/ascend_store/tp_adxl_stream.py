@@ -8,7 +8,7 @@ from datetime import timedelta
 from itertools import chain
 import json
 import logging
-import os
+from vllm_ascend import envs
 
 log = logging.getLogger(__name__)
 READY, FAILED = b"1", b"0"
@@ -64,8 +64,9 @@ def byte_ends(sizes, safe, capacity):
     return ends
 
 def open_store(b):
+    from .tp_kv_adxl import AdxlSetupError
     import torch.distributed as dist
-    timeout = timedelta(seconds=int(os.getenv("VLLM_ASCEND_KV_TP_BROADCAST_CONTROL_TIMEOUT","120")))
+    timeout = timedelta(seconds=int(envs.VLLM_ASCEND_KV_TP_BROADCAST_CONTROL_TIMEOUT))
     def open_one(port, master):
         return dist.TCPStore("127.0.0.1",port,b.tp_size,master,timeout,wait_for_workers=False)
     root = b.tp_rank == b.root_rank
@@ -78,14 +79,14 @@ def open_store(b):
             error = repr(exc)
     rows = b._gather((port,error))
     port,error = rows[b.root_rank]
-    if error: raise RuntimeError(f"ADXL control listener: {error}")
+    if error: raise AdxlSetupError(f"ADXL control listener: {error}")
     if not root:
         try:
             store = open_one(port, False)
         except Exception as exc:
             error = repr(exc)
     errors = b._gather(error)
-    if any(errors): raise RuntimeError(f"ADXL control connection: {errors}")
+    if any(errors): raise AdxlSetupError(f"ADXL control connection: {errors}")
     return store
 
 def get_ok(store, keys, addresses, sizes, lo, hi):
@@ -105,7 +106,18 @@ class Window:
 
     @classmethod
     def open(cls, broadcaster, raw):
+        from .tp_kv_adxl import AdxlSetupError
+        try:
+            weights, depth, capacity = cls.parse_config(raw)
+        except (ValueError, TypeError, KeyError) as exc:
+            raise AdxlSetupError(f"Invalid ADXL stream configuration: {exc}") from exc
+        return cls(open_store(broadcaster), weights, depth, capacity)
+
+    @staticmethod
+    def parse_config(raw):
         cfg = json.loads(raw)
+        if not isinstance(cfg, dict):
+            raise ValueError("expected a JSON object")
         weights = cfg.get("weights")
         capacity = cfg.get("chunk_bytes")
         depth = cfg["depth"]
@@ -118,7 +130,7 @@ class Window:
         if weights is not None and (not isinstance(weights, list) or not weights
                                     or any(type(w) is not int or w <= 0 for w in weights)):
             raise ValueError("positive integer weights required")
-        return cls(open_store(broadcaster), weights, depth, capacity)
+        return weights, depth, capacity
 
     def execute(self, owner, keys, addresses, sizes):
         fan = owner._tp_broadcaster.adxl
@@ -132,6 +144,7 @@ class Window:
         # Only chunks that can gate another GET need individual acknowledgements.
         # The final group completion covers the remaining tail of the window.
         peers = [r for r in range(b.tp_size) if r != b.root_rank]
+        ready_count = 0
         published = acknowledged = 0
         read_error = None
         ok = True
@@ -146,6 +159,7 @@ class Window:
                 if ok:
                     ok = get_ok(owner.m_store, keys, addresses, sizes, lo, hi)
                 self.store.set(ready, READY if ok else FAILED)
+                ready_count += 1
                 if ok: published += 1
             else:
                 ok = self.store.get(ready) == READY
@@ -170,7 +184,7 @@ class Window:
                        for r in peers]
             if pending:
                 self.store.multi_get(pending)
-            for k in range(i+1):
+            for k in range(ready_count):
                 self.store.delete_key(f"{prefix}{k}/ready")
             for k in range(ack_count):
                 for r in peers:

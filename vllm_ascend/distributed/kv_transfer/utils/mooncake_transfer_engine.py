@@ -28,8 +28,9 @@ class GlobalTE:
                     ret_value = engine.initialize(hostname, metadata_server, protocol, device_name)
                     if ret_value != 0:
                         raise RuntimeError(f"TransferEngine initialization failed with ret_value: {ret_value}")
-                    self.transfer_engine = engine
+                    # Publish the engine only after its comparison key is ready.
                     self._engine_args = requested_args
+                    self.transfer_engine = engine
         if self._engine_args != requested_args:
             raise RuntimeError(f"GlobalTE configuration mismatch: {self._engine_args} != {requested_args}")
         return self.transfer_engine
