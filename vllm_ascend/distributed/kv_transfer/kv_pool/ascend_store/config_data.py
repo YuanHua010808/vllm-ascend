@@ -992,6 +992,7 @@ class ReqMeta:
         discard_partial_chunks: bool = True,
         original_block_size: list[int] | int | None = None,
         kv_cache_group_families: list[str] | None = None,
+        allow_loaded_suffix_save: bool = False,
     ) -> ReqMeta | None:
         """Create the request metadata from a request tracker."""
         if block_hashes is None:
@@ -1030,9 +1031,14 @@ class ReqMeta:
             partial_block_index = None
 
         skip_save = skip_save or (num_tokens_to_save < chunk_boundary and partial_block_index is None)
-        # ASCEND_STORE_LOAD_SAVE_MUTEX_FIX
         if load_spec is not None and load_spec.can_load:
-            skip_save = True
+            # Asynchronous receive-only steps have no newly computed KV to save.
+            # The synchronous sender already filters the loaded interval per group.
+            hit_end = load_spec.kvpool_store_skip_tokens
+            if hit_end is None:
+                hit_end = load_spec.kvpool_cached_tokens
+            if not allow_loaded_suffix_save or num_tokens_to_save <= hit_end:
+                skip_save = True
         if skip_save and load_spec is None:
             return None
 

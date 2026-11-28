@@ -50,7 +50,9 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.coordinator import
     AscendStoreCoordinator,
     ExternalCachedBlockPool,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.tp_kv_broadcast import agree_broadcast_groups
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.kv_transfer import (
+    failed_get_blocks,
     KVCacheStoreKeyLayerRecvingThread,
     KVCacheStoreKeyLayerSendingThread,
     KVCacheStoreLayerRecvingThread,
@@ -398,9 +400,12 @@ class KVPoolWorker:
             )
         return builders
 
-    def _start_kv_transfer_threads(self) -> None:
+    def _start_kv_transfer_threads(self, registered_regions=()) -> None:
         if self._transfer_threads_started:
             return
+        broadcast_groups = agree_broadcast_groups(
+            self.tp_size, self.dcp_size, self.load_async, self.use_layerwise
+        )
 
         if self.use_layerwise:
             self.get_event = threading.Event()
@@ -515,6 +520,8 @@ class KVPoolWorker:
                     ready_event,
                     invalid_block_ids=self._invalid_block_ids,
                     invalid_block_ids_lock=self._invalid_block_ids_lock,
+                    broadcast_groups=broadcast_groups,
+                    registered_regions=registered_regions,
                 )
                 self.kv_recv_thread.start()
                 ready_event.wait()
@@ -805,10 +812,7 @@ class KVPoolWorker:
         # Initialize store, register buffers, and start transfer threads
         # directly here (like main) — no separate init_backend handshake.
         self.m_store.register_buffer(ptrs, lengths)
-        import os as _tp_env
-        if _tp_env.getenv("VLLM_ASCEND_KV_TP_BROADCAST_MODE") == "adxl_read":
-            self.m_store._tp_adxl_regions = tuple(zip(ptrs, lengths))
-        self._start_kv_transfer_threads()
+        self._start_kv_transfer_threads(tuple(zip(ptrs, lengths)))
 
     def start_load_kv(self, metadata: AscendConnectorMetadata):
         self.current_layer = 0
@@ -915,36 +919,8 @@ class KVPoolWorker:
                 key_list_c[:3],
             )
             ret = self.m_store.get(key_list_c, addr_list_c, size_list_c)
-            if ret is not None and any(r != 0 for r in ret):
-                missing_block_ids = record_failed_blocks(
-                    block_id_list_c,
-                    ret,
-                )
-                if len(request.block_ids_by_group) == 1:
-                    self._invalid_block_ids.update(missing_block_ids)
-                elif missing_block_ids:
-                    logger.error(
-                        "KV load failed for hybrid request %s. "
-                        "Skip invalid-block fallback to avoid scheduler crash. "
-                        "failed_blocks=%s",
-                        request.req_id,
-                        missing_block_ids,
-                    )
-            elif ret is None:
-                missing_block_ids = record_failed_blocks(
-                    block_id_list_c,
-                    [1] * len(block_id_list_c),
-                )
-                if len(request.block_ids_by_group) == 1:
-                    self._invalid_block_ids.update(missing_block_ids)
-                elif missing_block_ids:
-                    logger.error(
-                        "KV load failed for hybrid request %s. "
-                        "Skip invalid-block fallback to avoid scheduler crash. "
-                        "failed_blocks=%s",
-                        request.req_id,
-                        missing_block_ids,
-                    )
+            failed = failed_get_blocks(request, ret, block_id_list_c)
+            self._invalid_block_ids.update(failed)
             logger.debug(
                 "KV pool worker backend get returned request=%s token_len=%d groups=%s keys=%d",
                 request.req_id,

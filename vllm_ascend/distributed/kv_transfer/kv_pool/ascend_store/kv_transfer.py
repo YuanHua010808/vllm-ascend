@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ctypes
 import queue
+import sys
 import threading
 import time
 from collections import defaultdict
@@ -16,7 +17,8 @@ from vllm.v1.core.kv_cache_utils import maybe_convert_block_hash
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend.backend import Backend
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.tp_kv_broadcast import (
     TpKvBroadcaster,
-    parse_broadcast_group_ids,
+    TPRequestError,
+    agree_broadcast_groups,
 )
 
 # isort: off
@@ -500,7 +502,10 @@ class KVTransferThread(threading.Thread):
                 self._handle_request(request_data)
             except Exception as e:
                 if request_data is not None:
-                    self._handle_request_exception(request_data)
+                    stop_receiver = self._handle_request_exception(request_data)
+                    if stop_receiver:
+                        logger.exception("Stopping KV receive thread %s", self.name)
+                        return
                 logger.error(
                     "Error in KVCacheTransferThread(%s). type=%s, error=%s. Check thread state and request processing.",
                     self.name,
@@ -512,7 +517,7 @@ class KVTransferThread(threading.Thread):
         pass
 
     def _handle_request_exception(self, request_data: Any):
-        """Allow subclasses to complete queue/request bookkeeping on errors."""
+        """Complete bookkeeping; returning True stops this thread."""
         pass
 
     def lookup(
@@ -883,6 +888,20 @@ class KVCacheStoreSendingThread(KVTransferThread):
                 self.update_kv_event(stored_events)
 
 
+class KVReceiveError(RuntimeError):
+    """Invalid hybrid KV cannot be recovered through flat block ids."""
+
+
+def failed_get_blocks(req_meta, result, block_ids):
+    if result is None or len(result) != len(block_ids):
+        failed = set(block_ids)
+    else:
+        failed = record_failed_blocks(block_ids, result)
+    if failed and len(req_meta.block_ids_by_group) != 1:
+        raise KVReceiveError(f"Hybrid KV GET failed for {req_meta.req_id}: blocks={sorted(failed)}")
+    return failed
+
+
 class KVCacheStoreRecvingThread(KVTransferThread):
     def __init__(
         self,
@@ -896,6 +915,8 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         invalid_block_ids: set[int] | None = None,
         invalid_block_ids_lock: threading.Lock | None = None,
         worker: Any = None,
+        broadcast_groups=None,
+        registered_regions=(),
     ):
         super().__init__(
             m_store,
@@ -911,26 +932,10 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         self._invalid_block_ids_lock = invalid_block_ids_lock or threading.Lock()
         self.worker = worker
 
-        # --- TP-replicated KV cache HCCS broadcast (opt-in) ---
-        # Only kv_cache_group_ids listed here are treated as having
-        # byte-identical content on every TP rank (e.g. an MLA/DSA latent
-        # cache group). dcp_size > 1 is never safe to combine with this
-        # optimization in this revision (DCP may additionally shard a
-        # "replicated" group along the context dimension), so it is
-        # force-disabled in that case regardless of the env var.
-        group_ids = parse_broadcast_group_ids(envs_ascend.VLLM_ASCEND_KV_TP_BROADCAST_GROUPS)
-        if tp_size <= 1 or dcp_size > 1:
-            if group_ids:
-                logger.warning(
-                    "[KVPool][TPBroadcast] Ignoring VLLM_ASCEND_KV_TP_BROADCAST_GROUPS=%r "
-                    "because tp_size=%d dcp_size=%d (broadcast requires tp_size > 1 "
-                    "and dcp_size == 1).",
-                    envs_ascend.VLLM_ASCEND_KV_TP_BROADCAST_GROUPS,
-                    tp_size,
-                    dcp_size,
-                )
-            group_ids = frozenset()
-        self._tp_broadcast_group_ids = group_ids
+        self._fatal_error = None
+        if broadcast_groups is None:
+            broadcast_groups = agree_broadcast_groups(tp_size, dcp_size, True, False)
+        self._tp_broadcast_group_ids = broadcast_groups
         self._tp_broadcaster: TpKvBroadcaster | None = None
         if self._tp_broadcast_group_ids:
             self._tp_broadcaster = TpKvBroadcaster(
@@ -938,15 +943,19 @@ class KVCacheStoreRecvingThread(KVTransferThread):
                 tp_size=tp_size,
                 shard_bytes=envs_ascend.VLLM_ASCEND_KV_TP_BROADCAST_SHARD_BYTES,
             )
-            if self._tp_broadcaster.mode == "adxl_read":
-                from .tp_kv_adxl import Fanout
+            if self._tp_broadcaster.enabled and self._tp_broadcaster.mode == "adxl_read":
+                from .tp_kv_adxl import AdxlSetupError, Fanout
                 from .tp_kv_broadcast import scatter_waves
-                self._tp_broadcaster.adxl = Fanout(self._tp_broadcaster,
-                                                   getattr(self.m_store, "_tp_adxl_regions", ()), scatter_waves)
+                try:
+                    self._tp_broadcaster.adxl = Fanout(self._tp_broadcaster, registered_regions, scatter_waves)
+                except AdxlSetupError as exc:
+                    self._tp_broadcaster._initialization_failed("ADXL", str(exc))
             self._tp_broadcast_root_rank = self._tp_broadcaster.root_rank
             logger.info(
-                "[KVPool][TPBroadcast] Enabled for kv_cache_group_ids=%s "
+                "[KVPool][TPBroadcast] ready=%s mode=%s kv_cache_group_ids=%s "
                 "(tp_rank=%d tp_size=%d shard_bytes=%d)",
+                self._tp_broadcaster.enabled,
+                self._tp_broadcaster.mode,
                 self._tp_broadcast_group_ids,
                 tp_rank,
                 tp_size,
@@ -958,6 +967,8 @@ class KVCacheStoreRecvingThread(KVTransferThread):
             load_spec = req_meta.load_spec
             req_id = req_meta.req_id
             if load_spec is None:
+                if self._tp_broadcaster is not None and self._tp_broadcaster.enabled:
+                    self._handle_broadcast_group_entries(req_meta, [], [], [], [], "missing load spec")
                 logger.error("KV pool async recv request %s has no load spec; skip load.", req_id)
                 self.set_finished_request(req_id)
                 return
@@ -975,63 +986,17 @@ class KVCacheStoreRecvingThread(KVTransferThread):
                 self.set_finished_request(req_id)
                 return
 
-            # Entries for kv_cache_group_ids NOT eligible for TP broadcast:
-            # handled exactly as before (every rank independently reads its
-            # own rotated shard of keys from the remote store).
-            addr_list = []
-            size_list = []
-            key_list = []
-            block_id_list: list[int] = []
-            # Entries for kv_cache_group_ids eligible for TP broadcast
-            # (content is byte-identical on every TP rank, e.g. an MLA/DSA
-            # latent cache group): only tp_rank 0 reads from the remote
-            # store, every rank then gets the data via an HCCS broadcast.
-            # These lists are intentionally left unrotated and must stay in
-            # the same order on every rank for the collective to line up.
-            bcast_addr_list: list[list[int]] = []
-            bcast_size_list: list[list[int]] = []
-            bcast_key_list: list[str] = []
-            bcast_block_id_list: list[int] = []
-
-            group_ids = req_meta.kv_cache_group_ids or [0]
-            load_masks = self.token_database.load_mask(req_meta.block_hashes, token_len)
-            for group_id in group_ids:
-                block_ids = req_meta.block_ids_by_group[group_id]
-                group_block_size = self._get_block_size(group_id)
-                mask_num = load_spec.vllm_cached_tokens // group_block_size * group_block_size
-                is_bcast_group = group_id in self._tp_broadcast_group_ids
-
-                def chunk_filter(start: int, group_id=group_id) -> bool:
-                    return self.token_database.mask_allows_chunk(load_masks, group_id, start)
-
-                token_iter = self.token_database.process_token_key_strings_with_block_ids(
-                    token_len,
-                    req_meta.block_hashes,
-                    block_ids,
-                    mask_num,
-                    kv_cache_group_id=group_id,
-                    skip_null_blocks=self._skip_null_blocks(req_meta, group_id),
-                    chunk_filter=chunk_filter,
-                )
-                for start, end, key, _block_hash, block_id in token_iter:
-                    addr, size, block_id = self._prepare_value(
-                        start,
-                        end,
-                        block_ids,
-                        kv_cache_group_id=group_id,
-                        block_id=block_id,
-                    )
-                    if is_bcast_group:
-                        bcast_key_list.append(key)
-                        bcast_addr_list.append(addr)
-                        bcast_size_list.append(size)
-                        bcast_block_id_list.append(block_id)
-                    else:
-                        key_list.append(key)
-                        addr_list.append(addr)
-                        size_list.append(size)
-                        block_id_list.append(block_id)
-            if not key_list and not bcast_key_list:
+            active = self._tp_broadcaster is not None and self._tp_broadcaster.enabled
+            try:
+                normal, broadcast = self._collect_get_entries(req_meta, load_spec, token_len)
+            except Exception as exc:
+                if active:
+                    self._handle_broadcast_group_entries(req_meta, [], [], [], [], repr(exc))
+                raise
+            key_list, addr_list, size_list, block_id_list = normal
+            bcast_key_list, bcast_addr_list, bcast_size_list, bcast_block_id_list = broadcast
+            local_error = None
+            if not key_list and not bcast_key_list and not active:
                 self.set_finished_request(req_id)
                 return
 
@@ -1050,16 +1015,26 @@ class KVCacheStoreRecvingThread(KVTransferThread):
                     len(key_list_c),
                     key_list_c[:3],
                 )
-                ret = self.m_store.get(key_list_c, addr_list_c, size_list_c)
-                self._record_get_result(req_meta, ret, block_id_list_c)
+                try:
+                    ret = self.m_store.get(key_list_c, addr_list_c, size_list_c)
+                except Exception:
+                    logger.exception("KV backend GET failed req=%s", req_id)
+                    ret = None
+                try:
+                    self._record_get_result(req_meta, ret, block_id_list_c)
+                except KVReceiveError as exc:
+                    if not active:
+                        raise
+                    local_error = str(exc)
 
-            if bcast_key_list:
+            if active or bcast_key_list:
                 self._handle_broadcast_group_entries(
                     req_meta,
                     bcast_key_list,
                     bcast_addr_list,
                     bcast_size_list,
                     bcast_block_id_list,
+                    local_error,
                 )
 
             logger.debug(
@@ -1073,32 +1048,91 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         finally:
             self.request_queue.task_done()
 
+    def _collect_get_entries(self, req_meta, load_spec, token_len):
+        # Entries for kv_cache_group_ids NOT eligible for TP broadcast:
+        # handled exactly as before (every rank independently reads its
+        # own rotated shard of keys from the remote store).
+        addr_list = []
+        size_list = []
+        key_list = []
+        block_id_list: list[int] = []
+        # Entries for kv_cache_group_ids eligible for TP broadcast
+        # (content is byte-identical on every TP rank, e.g. an MLA/DSA
+        # latent cache group): only the configured TP root reads from the remote
+        # store, every rank then gets the data via an HCCS broadcast.
+        # These lists are intentionally left unrotated and must stay in
+        # the same order on every rank for the collective to line up.
+        bcast_addr_list: list[list[int]] = []
+        bcast_size_list: list[list[int]] = []
+        bcast_key_list: list[str] = []
+        bcast_block_id_list: list[int] = []
+
+        group_ids = req_meta.kv_cache_group_ids or [0]
+        load_masks = self.token_database.load_mask(req_meta.block_hashes, token_len)
+        for group_id in group_ids:
+            block_ids = req_meta.block_ids_by_group[group_id]
+            group_block_size = self._get_block_size(group_id)
+            mask_num = load_spec.vllm_cached_tokens // group_block_size * group_block_size
+            is_bcast_group = group_id in self._tp_broadcast_group_ids
+
+            def chunk_filter(start: int, group_id=group_id) -> bool:
+                return self.token_database.mask_allows_chunk(load_masks, group_id, start)
+
+            token_iter = self.token_database.process_token_key_strings_with_block_ids(
+                token_len,
+                req_meta.block_hashes,
+                block_ids,
+                mask_num,
+                kv_cache_group_id=group_id,
+                skip_null_blocks=self._skip_null_blocks(req_meta, group_id),
+                chunk_filter=chunk_filter,
+            )
+            for start, end, key, _block_hash, block_id in token_iter:
+                addr, size, block_id = self._prepare_value(
+                    start,
+                    end,
+                    block_ids,
+                    kv_cache_group_id=group_id,
+                    block_id=block_id,
+                )
+                if is_bcast_group:
+                    bcast_key_list.append(key)
+                    bcast_addr_list.append(addr)
+                    bcast_size_list.append(size)
+                    bcast_block_id_list.append(block_id)
+                else:
+                    key_list.append(key)
+                    addr_list.append(addr)
+                    size_list.append(size)
+                    block_id_list.append(block_id)
+        return (
+            (key_list, addr_list, size_list, block_id_list),
+            (bcast_key_list, bcast_addr_list, bcast_size_list, bcast_block_id_list),
+        )
+
     def _record_get_result(
         self,
         req_meta: ReqMeta,
         ret: list[int] | None,
         block_id_list_c: list[int],
     ) -> None:
-        """Shared failure-accounting helper for both the normal-group and
-        broadcast-group `get()` paths. Behavior matches the original
-        (pre-broadcast) inline logic exactly."""
-        if ret is not None and any(r != 0 for r in ret):
-            missing_block_ids = record_failed_blocks(block_id_list_c, ret)
-        elif ret is None:
-            missing_block_ids = record_failed_blocks(block_id_list_c, [1] * len(block_id_list_c))
-        else:
-            return
-        if len(req_meta.block_ids_by_group) == 1:
+        failed = failed_get_blocks(req_meta, ret, block_id_list_c)
+        if failed:
             with self._invalid_block_ids_lock:
-                self._invalid_block_ids.update(missing_block_ids)
-        elif missing_block_ids:
-            logger.error(
-                "KV load failed for hybrid request %s. "
-                "Skip invalid-block fallback to avoid scheduler crash. "
-                "failed_blocks=%s",
-                req_meta.req_id,
-                missing_block_ids,
-            )
+                self._invalid_block_ids.update(failed)
+
+    def _handle_request_exception(self, request_data):
+        # _handle_request has already balanced task_done() in its finally.
+        # Stop this receiver, and surface the failure on the vLLM worker thread.
+        with self.done_task_lock:
+            self._fatal_error = f"KV receive failed for {request_data.req_id}: {sys.exc_info()[1]}"
+        return True
+
+    def get_and_clear_finished_requests(self, req_ids=None):
+        with self.done_task_lock:
+            if self._fatal_error is not None:
+                raise KVReceiveError(self._fatal_error)
+        return super().get_and_clear_finished_requests(req_ids)
 
     def _handle_broadcast_group_entries(
         self,
@@ -1107,6 +1141,7 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         addr_list: list[list[int]],
         size_list: list[list[int]],
         block_id_list: list[int],
+        local_error=None,
     ) -> None:
         # TP_KV_BROADCAST_FIX_V4_2_PACKED
         import os
@@ -1117,23 +1152,23 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         if broadcaster is None:
             raise RuntimeError("Broadcast entries exist without a broadcaster")
 
-
         try:
             ready = broadcaster.prepare_request(
-                req_id, key_list, addr_list, size_list, block_id_list, src=root_rank
+                req_id, key_list, addr_list, size_list, block_id_list, src=root_rank, local_error=local_error
             )
-            if broadcaster.mode == "adxl_read":
-                if not ready:
-                    raise RuntimeError("ADXL request not ready")
+            if not key_list:
+                return
+            if ready and broadcaster.mode == "adxl_read":
                 broadcaster.adxl.prepare(addr_list, size_list)
                 if broadcaster.adxl.pipeline:
                     from .tp_adxl_pipeline import prepare
                     broadcaster.adxl.pipeline_batches = prepare(broadcaster.adxl, size_list)
+        except TPRequestError:
+            raise
         except Exception:
             logger.exception("[KVPool][TPBroadcastV2] request agreement failed req=%s; stopping worker", req_id)
-            # The base transfer thread catches Exception and reports request
-            # completion. Do not let malformed/unfinished collective data be
-            # consumed as valid KV through that generic exception handler.
+            # The control transport or an in-flight operation may be broken.
+            # Do not replay into buffers whose state is unknown.
             os._exit(86)
         if not ready:
             logger.warning("[KVPool][TPBroadcastV2] fallback_per_rank req=%s tp_rank=%d", req_id, self.tp_rank)
@@ -1146,9 +1181,11 @@ class KVCacheStoreRecvingThread(KVTransferThread):
             try:
                 if not execute(self, key_list, addr_list, size_list):
                     if len(req_meta.block_ids_by_group) != 1:
-                        raise RuntimeError("Hybrid KV pipeline GET failed")
+                        raise KVReceiveError(f"Hybrid KV pipeline GET failed for {req_id}")
                     self._record_get_result(req_meta, [1] * len(block_id_list), block_id_list)
                     return
+            except KVReceiveError:
+                raise
             except Exception:
                 logger.exception("[KVPool][TPBroadcastV2] pipeline failed req=%s", req_id)
                 os._exit(86)
@@ -1167,12 +1204,14 @@ class KVCacheStoreRecvingThread(KVTransferThread):
             # uninitialized or partially fetched KV if ANY key failed.
             if any(code != 0 for code in ret):
                 if len(req_meta.block_ids_by_group) != 1:
-                    raise RuntimeError("Hybrid KV remote GET failed; invalid-block recompute is unsupported by this base version")
+                    raise KVReceiveError(f"Hybrid KV remote GET failed for {req_id}")
                 self._record_get_result(req_meta, [1] * len(block_id_list), block_id_list)
                 logger.error("[KVPool][TPBroadcastV2] remote_get_failed req=%s keys=%d; data broadcast skipped", req_id, len(key_list))
                 return
             if not broadcaster.broadcast_nested(addr_list, size_list, src=root_rank):
                 raise RuntimeError("Communicator became unavailable after request agreement")
+        except KVReceiveError:
+            raise
         except Exception:
             logger.exception("[KVPool][TPBroadcastV2] collective failed req=%s; stopping worker without replay", req_id)
             os._exit(86)
