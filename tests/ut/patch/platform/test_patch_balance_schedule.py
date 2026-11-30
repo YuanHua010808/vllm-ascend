@@ -241,15 +241,18 @@ def test_balance_schedule_records_prefill_latency_after_lookup_retry(async_load)
     scheduler.connector = MagicMock()
     matched = 16 if async_load else 0
     scheduler.connector.get_num_new_matched_tokens.side_effect = [(None, True), (matched, async_load)]
+    scheduler._stage_prefill_cache_hits = MagicMock()
     scheduler._build_kv_connector_meta = MagicMock(return_value="meta")
 
     pending = scheduler.schedule()
     assert not pending.num_scheduled_tokens
     assert pending.prefill_latency_request_ids == ()
     assert latency.record_cache_lookup.call_count == 2
+    scheduler._stage_prefill_cache_hits.assert_not_called()
 
     output = scheduler.schedule()
     assert output.prefill_latency_request_ids == (request_id,)
+    scheduler._stage_prefill_cache_hits.assert_called_once_with(request, 0, matched)
     latency.check.assert_called_with(request_id)
     calls = latency.record_cache_lookup.call_args_list
     assert [(call.kwargs["source"], call.kwargs.get("matched_tokens")) for call in calls] == [

@@ -665,6 +665,15 @@ class BalanceScheduler(Scheduler):
                         self.encoder_cache_manager.free(request)
                     break
 
+                if latency is not None and request.num_computed_tokens == 0:
+                    stage_cache_hits = getattr(self, "_stage_prefill_cache_hits", None)
+                    if stage_cache_hits is not None:
+                        stage_cache_hits(
+                            request,
+                            num_new_local_computed_tokens,
+                            num_external_computed_tokens,
+                        )
+
                 # KVTransfer: the connector uses this info to determine
                 # if a load is needed. Note that
                 # This information is used to determine if a load is
