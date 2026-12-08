@@ -241,6 +241,8 @@ def test_balance_schedule_records_prefill_latency_after_lookup_retry(async_load)
     scheduler.connector = MagicMock()
     matched = 16 if async_load else 0
     scheduler.connector.get_num_new_matched_tokens.side_effect = [(None, True), (matched, async_load)]
+    timings = ({"mooncake_read_ns": 200, "mooncake_batch_query_ns": 20, "mooncake_batch_get_ns": 150},)
+    scheduler.connector.take_mooncake_read_timings_ns.return_value = timings
     scheduler._stage_prefill_cache_hits = MagicMock()
     scheduler._build_kv_connector_meta = MagicMock(return_value="meta")
 
@@ -248,6 +250,7 @@ def test_balance_schedule_records_prefill_latency_after_lookup_retry(async_load)
     assert not pending.num_scheduled_tokens
     assert pending.prefill_latency_request_ids == ()
     assert latency.record_cache_lookup.call_count == 2
+    scheduler.connector.take_mooncake_read_timings_ns.assert_not_called()
     scheduler._stage_prefill_cache_hits.assert_not_called()
 
     output = scheduler.schedule()
@@ -262,6 +265,9 @@ def test_balance_schedule_records_prefill_latency_after_lookup_retry(async_load)
         ("external", matched),
     ]
     assert all(call.args[0] == request_id and call.args[1] <= call.args[2] for call in calls)
+    scheduler.connector.take_mooncake_read_timings_ns.assert_called_once_with(request_id)
+    assert calls[1].kwargs["mooncake_read_timings_ns"] == ()
+    assert calls[3].kwargs["mooncake_read_timings_ns"] == timings
     if async_load:
         assert not output.num_scheduled_tokens
         assert request_id in latency.load_started

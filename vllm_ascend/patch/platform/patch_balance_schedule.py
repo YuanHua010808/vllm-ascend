@@ -514,6 +514,11 @@ class BalanceScheduler(Scheduler):
                                 time.monotonic_ns(),
                                 source="external",
                                 matched_tokens=ext_tokens,
+                                mooncake_read_timings_ns=(
+                                    self.connector.take_mooncake_read_timings_ns(request_id)
+                                    if ext_tokens is not None
+                                    else ()
+                                ),
                             )
 
                         if ext_tokens is None:
