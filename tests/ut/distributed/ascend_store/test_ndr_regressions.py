@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from importlib import import_module
 import errno
+import json
 import os
 from pathlib import Path
 import shutil
@@ -190,6 +191,104 @@ class TestNdr(unittest.TestCase):
             owner = NS(_tp_broadcaster=NS(adxl=fan), m_store=store)
             self.assertTrue(self.stream.Window(store, [1], 1).execute(owner, [], [], []))
             self.assertEqual(store.mock_calls, [])
+
+    def test_pack_plan_keeps_bytes_across_descriptor_and_chunk_limits(self):
+        start = 1024
+        chunks = self.broadcast.build_pack_plan([start, start + 65540, 200000],
+                                                [65540, 5, 9], 65542)
+        self.assertEqual([chunk["bytes"] for chunk in chunks], [65542, 12])
+        addresses = []
+        for chunk in chunks:
+            offset = 0
+            for address, packed_offset, size in chunk["entries"]:
+                self.assertEqual(packed_offset, offset)
+                self.assertLessEqual(size, 65536)
+                addresses.extend(range(address, address + size))
+                offset += size
+            self.assertEqual(offset, chunk["bytes"])
+        self.assertEqual(addresses, list(range(start, start + 65545)) + list(range(200000, 200009)))
+
+    def test_safe_cuts_respect_transitive_overlap_across_keys(self):
+        sizes = [[8, 2], [8], [8], [4]]
+        # Keys 0 and 2 overlap indirectly through key 1. Key 3 starts
+        # exactly where key 2 ends, so that final boundary is safe.
+        pointers = [100, 300, 106, 112, 120]
+        lengths = [8, 2, 8, 8, 4]
+        cuts = list(self.pipeline.safe_key_boundaries(sizes, pointers, lengths))
+        self.assertEqual(cuts, [(3, 26)])
+        self.assertEqual(self.pipeline.key_cut(sizes[:3], pointers[:-1], lengths[:-1]), 3)
+        self.assertEqual(list(self.pipeline.safe_key_boundaries([[8]], [100], [8])), [])
+
+    def test_root_and_peer_plan_from_the_same_source_layout(self):
+        sizes = [[4, 4], [8], [8]]
+        root_addresses = [100, 104, 106, 200]
+        peer_addresses = [400, 500, 600, 700]
+        for rank in (0, 1):
+            with self.subTest(rank=rank):
+                local, remote = ((root_addresses, peer_addresses) if rank == 0
+                                 else (peer_addresses, root_addresses))
+                fan = NS(b=NS(tp_rank=rank, root_rank=0), window=None, first_pct=25,
+                         plan=(local, remote, [4, 4, 8, 8], [(0, 2), (2, 4)]))
+                self.assertEqual(self.pipeline.prepare(fan, sizes),
+                                 [(0, 2, [(0, 2), (2, 3)]), (2, 3, [(3, 4)])])
+
+    def test_weighted_window_chooses_distinct_whole_key_cuts(self):
+        sizes = [[4]] * 6
+        fan = NS(b=NS(tp_rank=0, root_rank=0), window=NS(chunk_bytes=None, weights=[1, 2, 3]),
+                 plan=([100, 104, 108, 112, 116, 120], [], [4] * 6, [(0, 6)]))
+        self.assertEqual(self.pipeline.prepare(fan, sizes),
+                         [(0, 1, [(0, 1)]), (1, 3, [(1, 3)]), (3, 6, [(3, 6)])])
+        self.assertEqual(self.stream.split_ends(sizes, [(2, 8)], [1, 1, 1]), [2, 6])
+        self.assertEqual(self.stream.split_ends(sizes, [], [1]), [6])
+
+    def test_byte_window_keeps_oversize_key_intact(self):
+        sizes = [[5], [4], [11], [3]]
+        fan = NS(b=NS(tp_rank=0, root_rank=0), window=NS(chunk_bytes=8),
+                 plan=([100, 110, 120, 140], [], [5, 4, 11, 3], [(0, 4)]))
+        self.assertEqual(self.pipeline.prepare(fan, sizes),
+                         [(0, 1, [(0, 1)]), (1, 2, [(1, 2)]),
+                          (2, 3, [(2, 3)]), (3, 4, [(3, 4)])])
+        self.assertEqual(self.stream.byte_ends([[4], [4]], [(1, 4)], 8), [2])
+        self.assertEqual(self.stream.byte_ends([[4], [4], [8]], [(1, 4), (2, 8)], 8), [2, 3])
+
+    def test_window_opens_only_after_configuration_validation(self):
+        broadcaster = object()
+        with patch.object(self.stream, "open_store") as open_store:
+            for config in ([], {"weights": [1]}, {"depth": 0, "weights": [1]},
+                           {"depth": 1}, {"depth": 1, "chunk_bytes": 8, "weights": [1]},
+                           {"depth": 1, "chunk_bytes": True}, {"depth": 1, "weights": [1, 0]}):
+                with self.subTest(config=config), self.assertRaises(self.adxl.AdxlSetupError):
+                    self.stream.Window.open(broadcaster, json.dumps(config))
+            open_store.assert_not_called()
+            for config in ({"depth": 2, "chunk_bytes": 8}, {"depth": 2, "weights": [1, 3]}):
+                with self.subTest(config=config):
+                    window = self.stream.Window.open(broadcaster, json.dumps(config))
+                    self.assertEqual(window.depth, 2)
+                    self.assertEqual(window.chunk_bytes, config.get("chunk_bytes"))
+                    self.assertEqual(window.weights, config.get("weights"))
+                    self.assertIs(window.store, open_store.return_value)
+
+    def test_peer_read_failure_publishes_negative_ack_before_drain(self):
+        control_store = Mock()
+        control_store.get.side_effect = [b"1", b"0"]
+        broadcaster = NS(tp_rank=1, root_rank=0, tp_size=2, _sequence=17,
+                         _gather=Mock(side_effect=lambda state: [(False, None), state]))
+        native = Mock()
+        native.read.side_effect = RuntimeError("peer read failed")
+        fan = NS(b=broadcaster, native=native, plan=([100, 200], [300, 400], [8, 8], []),
+                 pipeline_batches=[(0, 1, [(0, 1)]), (1, 2, [(1, 2)])])
+        owner = NS(_tp_broadcaster=NS(adxl=fan))
+        window = self.stream.Window(control_store, [1, 1], 1)
+        events = Mock()
+        events.attach_mock(control_store.set, "publish")
+        events.attach_mock(broadcaster._gather, "drain")
+        with self.assertRaisesRegex(RuntimeError, "peer read failed"):
+            window.execute(owner, ["a", "b"], [[100], [200]], [[8], [8]])
+        native.read.assert_called_once_with([100, 200], [300, 400], [8, 8], [(0, 1)])
+        control_store.set.assert_called_once_with("q17/0/ack1", self.stream.FAILED)
+        broadcaster._gather.assert_called_once_with((False, repr(native.read.side_effect)))
+        self.assertEqual([event[0] for event in events.mock_calls], ["publish", "drain"])
+        control_store.delete_key.assert_not_called()
 
     def test_partial_sync_hit_and_receive_only_step(self):
         for hit, sync, skip, expected in [(4, True, False, True), (8, True, False, False),
